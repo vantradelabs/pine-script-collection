@@ -1,0 +1,108 @@
+// ═══════════════════════════════════════════════════════════════════════════
+//  STATISTICAL REGRESSION CHANNEL (Z-SCORE)  ·  Vantrade  ·  Pine Script v6
+// ───────────────────────────────────────────────────────────────────────────
+//  WHAT IT DOES
+//    Fits a true least-squares regression line over the lookback, wraps it in
+//    standard-deviation channels built from the regression RESIDUALS (not raw
+//    price stdev), and reports the live z-score — how many σ price sits from
+//    fair value. Mean-reversion signals fire only when the trend is statistically
+//    flat (regime-aware), so you are not fading a real trend.
+//
+//  WHY IT IS DIFFERENT
+//    · A genuine straight LS channel (slope + intercept computed analytically),
+//      redrawn on the last bar — not a curving per-bar linreg plot pretending to
+//      be a channel.
+//    · Channels use residual σ and the regression's R² is displayed, so you can
+//      see how well the line actually fits before trusting it.
+//    · Visualisation: straight mid + ±1/±2σ rails, a residual z-score readout,
+//      and the line colours by slope sign.
+//
+//  PARAMETERS    lookback · σ multipliers · z-entry · max |slope| for signals
+//  ALERTS        Reversion long/short, z-score extreme
+//  LIMITATIONS   Channel is recomputed on the last bar; signals evaluate live z.
+// ═══════════════════════════════════════════════════════════════════════════
+//@version=6
+indicator("Statistical Regression Channel [Vantrade]", shorttitle="LR-ZSCORE", overlay=true, max_lines_count=20, max_labels_count=20)
+
+// ── Inputs ──────────────────────────────────────────────────────────────────
+len    = input.int(100, "Lookback", minval=20)
+src    = input.source(close, "Source")
+m1     = input.float(1.0, "σ Inner", step=0.5)
+m2     = input.float(2.0, "σ Outer", step=0.5)
+zEntry = input.float(2.0, "Z-Score Entry", step=0.25)
+flatMax= input.float(0.6, "Max |Slope-σ| for Reversion", step=0.1,
+                     tooltip="Slope normalised by σ; signals only when |slope| below this (range regime).")
+
+// ── Least-squares fit over `len` bars ────────────────────────────────────────
+// x = 0..len-1 (0 = oldest in window). Closed-form slope/intercept.
+n   = len
+sx  = (n - 1) * n / 2.0
+sxx = (n - 1) * n * (2 * n - 1) / 6.0
+sy  = 0.0
+sxy = 0.0
+for i = 0 to n - 1
+    px = i
+    py = src[n - 1 - i]
+    sy  += py
+    sxy += px * py
+denom = (n * sxx - sx * sx)
+slope = denom != 0 ? (n * sxy - sx * sy) / denom : 0.0
+intr  = (sy - slope * sx) / n
+
+// residual σ and R²
+ssRes = 0.0
+ssTot = 0.0
+meanY = sy / n
+for i = 0 to n - 1
+    py  = src[n - 1 - i]
+    fit = intr + slope * i
+    ssRes += math.pow(py - fit, 2)
+    ssTot += math.pow(py - meanY, 2)
+sigma = math.sqrt(ssRes / n)
+r2    = ssTot > 0 ? 1 - ssRes / ssTot : 0.0
+
+// current fair value (x = n-1) and live z-score
+fairNow = intr + slope * (n - 1)
+zNow    = sigma > 0 ? (src - fairNow) / sigma : 0.0
+slopeN  = sigma > 0 ? slope / sigma : 0.0   // slope normalised by σ
+flat    = math.abs(slopeN) <= flatMax
+
+// ── Draw the straight channel on the last bar ────────────────────────────────
+var line midL = na
+var line u1L = na
+var line l1L = na
+var line u2L = na
+var line l2L = na
+var label info = na
+
+if barstate.islast
+    line.delete(midL)
+    line.delete(u1L)
+    line.delete(l1L)
+    line.delete(u2L)
+    line.delete(l2L)
+    label.delete(info)
+    x1 = bar_index - (n - 1)
+    x2 = bar_index
+    y1 = intr
+    y2 = intr + slope * (n - 1)
+    col = slope >= 0 ? color.new(#3fb950, 0) : color.new(#f85149, 0)
+    midL := line.new(x1, y1, x2, y2, color=col, width=2)
+    u1L  := line.new(x1, y1 + m1*sigma, x2, y2 + m1*sigma, color=color.new(#2dd4bf,40), style=line.style_dashed)
+    l1L  := line.new(x1, y1 - m1*sigma, x2, y2 - m1*sigma, color=color.new(#2dd4bf,40), style=line.style_dashed)
+    u2L  := line.new(x1, y1 + m2*sigma, x2, y2 + m2*sigma, color=color.new(#f59e0b,40), style=line.style_dotted)
+    l2L  := line.new(x1, y1 - m2*sigma, x2, y2 - m2*sigma, color=color.new(#f59e0b,40), style=line.style_dotted)
+    txt = "z " + str.tostring(zNow,"#.00") + "  ·  R² " + str.tostring(r2,"#.00") + "  ·  " + (flat ? "RANGE" : "TREND")
+    info := label.new(x2, y2 + m2*sigma, txt, style=label.style_label_left, color=color.new(#21262d,0), textcolor=color.white, size=size.small)
+
+// ── Signals (regime-gated) ───────────────────────────────────────────────────
+longSig  = flat and ta.crossover(zNow, -zEntry) and barstate.isconfirmed
+shortSig = flat and ta.crossunder(zNow,  zEntry) and barstate.isconfirmed
+plotshape(longSig,  "Reversion Long",  shape.labelup,   location.belowbar, color.new(#3fb950,0), text="L", textcolor=color.white, size=size.small)
+plotshape(shortSig, "Reversion Short", shape.labeldown, location.abovebar, color.new(#f85149,0), text="S", textcolor=color.white, size=size.small)
+
+// ── Alerts ───────────────────────────────────────────────────────────────────
+alertcondition(longSig,  "Reversion Long",  "Price ≤ -z within a flat regression channel")
+alertcondition(shortSig, "Reversion Short", "Price ≥ +z within a flat regression channel")
+if (longSig or shortSig)
+    alert('{"ticker":"' + syminfo.ticker + '","signal":"' + (longSig?"REV_LONG":"REV_SHORT") + '","z":' + str.tostring(zNow,"#.00") + ',"r2":' + str.tostring(r2,"#.00") + '}', alert.freq_once_per_bar_close)

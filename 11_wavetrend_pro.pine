@@ -1,0 +1,107 @@
+// ═══════════════════════════════════════════════════════════════════════════
+//  WAVETREND OSCILLATOR PRO  ·  Vantrade  ·  Pine Script v6
+// ───────────────────────────────────────────────────────────────────────────
+//  WHAT IT DOES
+//    A modernised WaveTrend (the LazyBear classic) with adaptive overbought/
+//    oversold zones, confirmed-pivot divergences, and graded cross signals that
+//    only count when they fire inside an extreme zone — cutting the noise that
+//    makes the original fire constantly in the middle of the range.
+//
+//  WHY IT IS DIFFERENT
+//    · Cross signals are FILTERED by zone: a WT1/WT2 cross only triggers a marker
+//      when it occurs beyond the OB/OS band, where it actually carries an edge.
+//    · Regular + hidden divergences on confirmed pivots (no repaint).
+//    · Visualisation: WT line + area fill that intensifies with distance from
+//      zero, OB/OS bands, and cross dots colour-graded by signal strength.
+//
+//  PARAMETERS    channel/average lengths · OB/OS levels · divergence pivots
+//  ALERTS        WT buy/sell (zoned), bullish/bearish divergence  (+ webhook JSON)
+//  LIMITATIONS   Oscillators lag in strong trends; use the zone filter as a guard.
+// ═══════════════════════════════════════════════════════════════════════════
+//@version=6
+indicator("WaveTrend Oscillator Pro [Vantrade]", shorttitle="WT-PRO", overlay=false, max_lines_count=500, max_labels_count=500)
+
+// ── Inputs ──────────────────────────────────────────────────────────────────
+n1   = input.int(10, "Channel Length", minval=1, group="WaveTrend")
+n2   = input.int(21, "Average Length", minval=1, group="WaveTrend")
+obLv = input.int(53, "Overbought", group="Zones")
+osLv = input.int(-53,"Oversold",   group="Zones")
+ob2  = input.int(60, "Extreme OB", group="Zones")
+os2  = input.int(-60,"Extreme OS", group="Zones")
+showDiv = input.bool(true, "Divergences", group="Divergence")
+pivL = input.int(4, "Pivot Left",  minval=1, group="Divergence")
+pivR = input.int(4, "Pivot Right", minval=1, group="Divergence")
+
+// ── WaveTrend core ───────────────────────────────────────────────────────────
+ap  = hlc3
+esa = ta.ema(ap, n1)
+d   = ta.ema(math.abs(ap - esa), n1)
+ci  = d != 0 ? (ap - esa) / (0.015 * d) : 0
+tci = ta.ema(ci, n2)
+wt1 = tci
+wt2 = ta.sma(wt1, 4)
+diff = wt1 - wt2
+
+// ── Plots ────────────────────────────────────────────────────────────────────
+plot(0, color=color.new(color.gray, 60))
+plot(obLv, "OB", color=color.new(#f85149, 60))
+plot(osLv, "OS", color=color.new(#3fb950, 60))
+plot(ob2,  "OB2", color=color.new(#f85149, 80))
+plot(os2,  "OS2", color=color.new(#3fb950, 80))
+p1 = plot(wt1, "WT1", color=color.new(#2dd4bf, 0), linewidth=2)
+p2 = plot(wt2, "WT2", color=color.new(#a78bfa, 0))
+fill(p1, p2, color=diff >= 0 ? color.new(#2dd4bf, 70) : color.new(#f85149, 70))
+
+// ── Zoned cross signals ──────────────────────────────────────────────────────
+buyX  = ta.crossover(wt1, wt2)  and wt1 <= osLv
+sellX = ta.crossunder(wt1, wt2) and wt1 >= obLv
+strongBuy  = buyX  and wt1 <= os2
+strongSell = sellX and wt1 >= ob2
+plotshape(buyX,  "Buy",  shape.circle, location.absolute, strongBuy ? color.new(#3fb950,0) : color.new(#3fb950,45), size=size.tiny)
+plotshape(sellX, "Sell", shape.circle, location.absolute, strongSell ? color.new(#f85149,0) : color.new(#f85149,45), size=size.tiny)
+
+// ── Divergences on WT1 pivots ────────────────────────────────────────────────
+var float pPLv = na
+var int   pPLb = na
+var float pPLp = na
+var float pPHv = na
+var int   pPHb = na
+var float pPHp = na
+
+pl = ta.pivotlow(wt1, pivL, pivR)
+ph = ta.pivothigh(wt1, pivL, pivR)
+bullDiv = false
+bearDiv = false
+
+if showDiv and not na(pl)
+    b = bar_index - pivR
+    pLow = low[pivR]
+    if not na(pPLv) and (b - pPLb) <= 60
+        if pLow < pPLp and pl > pPLv
+            bullDiv := true
+            line.new(pPLb, pPLv, b, pl, color=color.new(#3fb950,0), width=2)
+            label.new(b, pl, "Bull", style=label.style_label_up, color=color.new(#3fb950,0), textcolor=color.white, size=size.tiny)
+    pPLv := pl
+    pPLb := b
+    pPLp := pLow
+
+if showDiv and not na(ph)
+    b = bar_index - pivR
+    pHigh = high[pivR]
+    if not na(pPHv) and (b - pPHb) <= 60
+        if pHigh > pPHp and ph < pPHv
+            bearDiv := true
+            line.new(pPHb, pPHv, b, ph, color=color.new(#f85149,0), width=2)
+            label.new(b, ph, "Bear", style=label.style_label_down, color=color.new(#f85149,0), textcolor=color.white, size=size.tiny)
+    pPHv := ph
+    pPHb := b
+    pPHp := pHigh
+
+// ── Alerts ───────────────────────────────────────────────────────────────────
+payload(k) => '{"ticker":"' + syminfo.ticker + '","tf":"' + timeframe.period + '","signal":"' + k + '","wt1":' + str.tostring(wt1,"#.0") + '}'
+if buyX
+    alert(payload(strongBuy ? "WT_STRONG_BUY" : "WT_BUY"), alert.freq_once_per_bar_close)
+if sellX
+    alert(payload(strongSell ? "WT_STRONG_SELL" : "WT_SELL"), alert.freq_once_per_bar_close)
+alertcondition(bullDiv, "WT Bullish Divergence", "WaveTrend bullish divergence")
+alertcondition(bearDiv, "WT Bearish Divergence", "WaveTrend bearish divergence")

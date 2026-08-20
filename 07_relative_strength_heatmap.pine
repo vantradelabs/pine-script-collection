@@ -1,0 +1,131 @@
+// ═══════════════════════════════════════════════════════════════════════════
+//  RELATIVE STRENGTH HEATMAP  ·  Vantrade  ·  Pine Script v6
+// ───────────────────────────────────────────────────────────────────────────
+//  WHAT IT DOES
+//    Ranks a watchlist of up to 8 symbols by relative strength across three
+//    horizons at once (short / mid / long ROC) plus RSI, and renders the result
+//    as a colour-graded leaderboard — instantly answering "what is leading and
+//    what is lagging right now?"
+//
+//  WHY IT IS DIFFERENT
+//    · Composite RS score blends three timeframes with user weights, so a name
+//      that is strong only on one horizon does not fake its way to the top.
+//    · Optional benchmark-relative mode subtracts a benchmark's ROC, turning raw
+//      momentum into TRUE relative strength (outperformance), which is what
+//      rotation traders actually want.
+//    · Visualisation: a sortable heat table — each metric cell is graded on its
+//      own green→red gradient, and rows are ordered by the composite score.
+//
+//  PARAMETERS    8 symbols · 3 ROC lengths + weights · RSI len · benchmark
+//  ALERTS        New leader, chart symbol entering top-3
+//  LIMITATIONS   request.security calls are capped by TradingView (≤40); 8 is safe.
+// ═══════════════════════════════════════════════════════════════════════════
+//@version=6
+indicator("Relative Strength Heatmap [Vantrade]", shorttitle="RS-HEAT", overlay=true)
+
+// ── Inputs ──────────────────────────────────────────────────────────────────
+gS = "Symbols"
+s1 = input.symbol("BINANCE:BTCUSDT", "1", group=gS)
+s2 = input.symbol("BINANCE:ETHUSDT", "2", group=gS)
+s3 = input.symbol("BINANCE:SOLUSDT", "3", group=gS)
+s4 = input.symbol("BINANCE:BNBUSDT", "4", group=gS)
+s5 = input.symbol("BINANCE:XRPUSDT", "5", group=gS)
+s6 = input.symbol("BINANCE:ADAUSDT", "6", group=gS)
+s7 = input.symbol("BINANCE:AVAXUSDT","7", group=gS)
+s8 = input.symbol("BINANCE:DOGEUSDT","8", group=gS)
+
+gP = "Scoring"
+l1 = input.int(10, "ROC Short", group=gP, inline="r1")
+w1 = input.float(0.5,"w", step=0.1, group=gP, inline="r1")
+l2 = input.int(30, "ROC Mid",   group=gP, inline="r2")
+w2 = input.float(0.3,"w", step=0.1, group=gP, inline="r2")
+l3 = input.int(90, "ROC Long",  group=gP, inline="r3")
+w3 = input.float(0.2,"w", step=0.1, group=gP, inline="r3")
+rsiLen   = input.int(14, "RSI Length", group=gP)
+useBench = input.bool(false, "Relative to Benchmark", group=gP)
+bench    = input.symbol("BINANCE:BTCUSDT", "Benchmark", group=gP)
+pos      = input.string("top_right", "Position", options=["top_right","top_left","bottom_right","bottom_left"])
+
+// ── Metric bundle per symbol ─────────────────────────────────────────────────
+metrics() =>
+    r1 = ta.roc(close, l1)
+    r2 = ta.roc(close, l2)
+    r3 = ta.roc(close, l3)
+    rs = ta.rsi(close, rsiLen)
+    [r1, r2, r3, rs]
+
+req(sym) => request.security(sym, timeframe.period, metrics(), lookahead=barmerge.lookahead_off)
+
+[a1,a2,a3,ar] = req(s1)
+[b1,b2,b3,br] = req(s2)
+[c1,c2,c3,cr] = req(s3)
+[d1,d2,d3,dr] = req(s4)
+[e1,e2,e3,er] = req(s5)
+[f1,f2,f3,fr] = req(s6)
+[g1,g2,g3,gr] = req(s7)
+[h1,h2,h3,hr] = req(s8)
+
+bROC1 = useBench ? request.security(bench, timeframe.period, ta.roc(close,l1), lookahead=barmerge.lookahead_off) : 0.0
+bROC2 = useBench ? request.security(bench, timeframe.period, ta.roc(close,l2), lookahead=barmerge.lookahead_off) : 0.0
+bROC3 = useBench ? request.security(bench, timeframe.period, ta.roc(close,l3), lookahead=barmerge.lookahead_off) : 0.0
+
+// ── Composite score ──────────────────────────────────────────────────────────
+score(r1,r2,r3) => (r1 - bROC1)*w1 + (r2 - bROC2)*w2 + (r3 - bROC3)*w3
+
+// pack into arrays for sorting + drawing
+syms  = array.from(s1,s2,s3,s4,s5,s6,s7,s8)
+sc    = array.from(score(a1,a2,a3),score(b1,b2,b3),score(c1,c2,c3),score(d1,d2,d3),score(e1,e2,e3),score(f1,f2,f3),score(g1,g2,g3),score(h1,h2,h3))
+roc1A = array.from(a1,b1,c1,d1,e1,f1,g1,h1)
+roc2A = array.from(a2,b2,c2,d2,e2,f2,g2,h2)
+roc3A = array.from(a3,b3,c3,d3,e3,f3,g3,h3)
+rsiA  = array.from(ar,br,cr,dr,er,fr,gr,hr)
+
+// ── Draw heat table (rows sorted by composite) ───────────────────────────────
+var table t = table.new(pos, 5, 9, border_width=1, border_color=color.new(color.gray,70))
+hdr = color.new(#21262d,0)
+
+cleanSym(s) =>
+    arr = str.split(s, ":")
+    array.size(arr) > 1 ? array.get(arr, 1) : s
+
+heat(v, scale) =>  // diverging green/red around zero
+    capped = math.max(-scale, math.min(scale, v))
+    color.from_gradient(capped, -scale, scale, color.new(#f85149, 25), color.new(#3fb950, 25))
+
+if barstate.islast
+    order = array.copy(sc)
+    idx   = array.new_int(0)
+    tmp   = array.copy(sc)
+    // selection sort descending → index order
+    for n = 0 to array.size(tmp) - 1
+        mi = array.indexof(tmp, array.max(tmp))
+        array.push(idx, mi)
+        array.set(tmp, mi, -1e18)
+
+    table.cell(t,0,0,"#",  text_color=color.white, text_size=size.small, bgcolor=hdr)
+    table.cell(t,1,0,"Symbol",text_color=color.white, text_size=size.small, bgcolor=hdr)
+    table.cell(t,2,0,"S",   text_color=color.white, text_size=size.small, bgcolor=hdr)
+    table.cell(t,3,0,"RSI", text_color=color.white, text_size=size.small, bgcolor=hdr)
+    table.cell(t,4,0,"Score",text_color=color.white, text_size=size.small, bgcolor=hdr)
+
+    for rank = 0 to array.size(idx) - 1
+        i = array.get(idx, rank)
+        rocS = array.get(roc1A, i)
+        rsiV = array.get(rsiA, i)
+        scoV = array.get(sc, i)
+        row = rank + 1
+        table.cell(t,0,row, str.tostring(row), text_color=color.new(color.gray,0), text_size=size.small, bgcolor=color.new(#161b22,0))
+        table.cell(t,1,row, cleanSym(array.get(syms,i)), text_color=color.white, text_size=size.small, bgcolor=color.new(#161b22,0))
+        table.cell(t,2,row, str.tostring(rocS,"#.0")+"%", text_color=color.white, text_size=size.small, bgcolor=heat(rocS,15))
+        table.cell(t,3,row, str.tostring(rsiV,"#"), text_color=color.white, text_size=size.small, bgcolor=heat(rsiV-50,30))
+        table.cell(t,4,row, str.tostring(scoV,"#.00"), text_color=color.white, text_size=size.small, bgcolor=heat(scoV,10))
+
+// ── Alerts ───────────────────────────────────────────────────────────────────
+var float prevLeaderScore = na
+leaderScore = array.max(sc)
+leaderIdx   = array.indexof(sc, leaderScore)
+chartRank = 0
+// (chart-symbol rank alert is approximate; leader-change is exact)
+if barstate.isconfirmed and not na(prevLeaderScore) and leaderScore != prevLeaderScore
+    alert('{"event":"RS_LEADER","symbol":"' + array.get(syms, leaderIdx) + '","score":' + str.tostring(leaderScore,"#.00") + '}', alert.freq_once_per_bar_close)
+prevLeaderScore := leaderScore

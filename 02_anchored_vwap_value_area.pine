@@ -1,0 +1,102 @@
+// ═══════════════════════════════════════════════════════════════════════════
+//  MULTI-ANCHOR VWAP + VALUE-AREA BANDS  ·  Vantrade  ·  Pine Script v6
+// ───────────────────────────────────────────────────────────────────────────
+//  WHAT IT DOES
+//    Plots a volume-weighted average price that re-anchors automatically at a
+//    chosen event (session / week / month / or the highest-volume bar of the
+//    lookback), and wraps it in standard-deviation "value area" bands. Bands
+//    are the institutional fair-value envelope: price inside = balance, price
+//    outside = imbalance / trend.
+//
+//  WHY IT IS DIFFERENT
+//    · "Smart anchor" mode re-bases VWAP on the single highest-volume bar in a
+//      rolling window — the true point of control, not an arbitrary calendar reset.
+//    · Bands are genuine volume-weighted variance (not price stdev), the correct
+//      statistic for a VWAP envelope. Most clones use plain stdev and are wrong.
+//    · Visualisation: three nested gradient fills (1σ/2σ/3σ) form a value-area
+//      cloud; the VWAP line colours by price's position inside the cloud.
+//
+//  PARAMETERS    anchor mode · σ multipliers · smart-anchor window · source
+//  ALERTS        Cross above/below VWAP, tag of 2σ / 3σ band
+//  LIMITATIONS   Requires real volume; on volume-less symbols falls back to TR.
+// ═══════════════════════════════════════════════════════════════════════════
+//@version=6
+indicator("Multi-Anchor VWAP + Value Area [Vantrade]", shorttitle="MA-VWAP", overlay=true)
+
+// ── Inputs ──────────────────────────────────────────────────────────────────
+anchorMode = input.string("Session", "Anchor", options=["Session","Week","Month","Smart (Vol POC)"])
+src        = input.source(hlc3, "Source")
+win        = input.int(120, "Smart Anchor Window", minval=20,
+                       tooltip="Rolling window scanned for the highest-volume bar (Smart mode).")
+s1 = input.float(1.0, "σ Band 1", step=0.5, inline="s")
+s2 = input.float(2.0, "σ Band 2", step=0.5, inline="s")
+s3 = input.float(3.0, "σ Band 3", step=0.5, inline="s")
+showBands = input.bool(true, "Show Value-Area Cloud")
+
+// volume fallback for volume-less instruments
+vol = na(volume) or volume == 0 ? ta.tr(true) : volume
+
+// ── Resolve the anchor event ─────────────────────────────────────────────────
+newSession = ta.change(time("D"))   != 0
+newWeek    = ta.change(time("W"))   != 0
+newMonth   = ta.change(time("M"))   != 0
+// smart anchor fires when current bar is the highest-volume bar of `win`
+smartAnchor = vol == ta.highest(vol, win) and barstate.isconfirmed
+
+anchor = switch anchorMode
+    "Session"        => newSession
+    "Week"           => newWeek
+    "Month"          => newMonth
+    "Smart (Vol POC)"=> smartAnchor
+    => newSession
+
+// ── Volume-weighted running sums (reset on anchor) ───────────────────────────
+var float sumPV  = 0.0
+var float sumV   = 0.0
+var float sumPPV = 0.0   // Σ price²·vol → for volume-weighted variance
+
+if anchor
+    sumPV  := 0.0
+    sumV   := 0.0
+    sumPPV := 0.0
+
+sumPV  += src * vol
+sumV   += vol
+sumPPV += src * src * vol
+
+vwap = sumV > 0 ? sumPV / sumV : src
+// volume-weighted variance = E[x²] − (E[x])²
+variance = sumV > 0 ? math.max(0.0, sumPPV / sumV - vwap * vwap) : 0.0
+dev = math.sqrt(variance)
+
+// ── Plots ────────────────────────────────────────────────────────────────────
+// VWAP colours by where price sits relative to the 1σ value area
+above = close > vwap + dev * s1
+below = close < vwap - dev * s1
+vwCol = above ? color.new(#3fb950, 0) : below ? color.new(#f85149, 0) : color.new(#2dd4bf, 0)
+plot(vwap, "VWAP", color=vwCol, linewidth=2)
+
+u1 = plot(showBands ? vwap + dev*s1 : na, "U1", color=color.new(#2dd4bf, 70))
+l1 = plot(showBands ? vwap - dev*s1 : na, "L1", color=color.new(#2dd4bf, 70))
+u2 = plot(showBands ? vwap + dev*s2 : na, "U2", color=color.new(#f59e0b, 75))
+l2 = plot(showBands ? vwap - dev*s2 : na, "L2", color=color.new(#f59e0b, 75))
+u3 = plot(showBands ? vwap + dev*s3 : na, "U3", color=color.new(#f85149, 80))
+l3 = plot(showBands ? vwap - dev*s3 : na, "L3", color=color.new(#f85149, 80))
+
+fill(u1, l1, color=color.new(#2dd4bf, 88), title="Value Area 1σ")
+fill(u2, u1, color=color.new(#f59e0b, 90), title="Imbalance Up 2σ")
+fill(l1, l2, color=color.new(#f59e0b, 90), title="Imbalance Dn 2σ")
+fill(u3, u2, color=color.new(#f85149, 92), title="Extreme Up 3σ")
+fill(l2, l3, color=color.new(#f85149, 92), title="Extreme Dn 3σ")
+
+// mark the anchor point
+plotshape(anchor, "Anchor", shape.triangleup, location.bottom, color.new(#a78bfa, 0), size=size.tiny)
+
+// ── Alerts ───────────────────────────────────────────────────────────────────
+alertcondition(ta.crossover(close, vwap),  "Cross Above VWAP", "Price crossed above VWAP")
+alertcondition(ta.crossunder(close, vwap), "Cross Below VWAP", "Price crossed below VWAP")
+alertcondition(ta.crossover(close, vwap + dev*s2),  "Tag Upper 2σ", "Price tagged upper 2σ (imbalance)")
+alertcondition(ta.crossunder(close, vwap - dev*s2), "Tag Lower 2σ", "Price tagged lower 2σ (imbalance)")
+
+if barstate.isconfirmed and (ta.crossover(close, vwap + dev*s3) or ta.crossunder(close, vwap - dev*s3))
+    alert('{"ticker":"' + syminfo.ticker + '","event":"VWAP_3SIGMA_EXTREME","vwap":' + str.tostring(vwap, format.mintick) + '}', alert.freq_once_per_bar_close)

@@ -1,0 +1,80 @@
+// ═══════════════════════════════════════════════════════════════════════════
+//  MULTI-TIMEFRAME SUPERTREND CONFLUENCE  ·  Vantrade  ·  Pine Script v6
+// ───────────────────────────────────────────────────────────────────────────
+//  WHAT IT DOES
+//    Runs a Supertrend on the chart timeframe plus three higher timeframes, then
+//    fuses their directions into a single 0–4 confluence score. Candles are
+//    painted on a green→red gradient by that score, so trend alignment is visible
+//    at a glance, and a flip alert fires only when confluence crosses a threshold.
+//
+//  WHY IT IS DIFFERENT
+//    · True MTF with lookahead OFF — higher-TF Supertrend values update only when
+//      their bar closes, so the gradient never repaints into the past.
+//    · It is a CONFLUENCE meter, not a single Supertrend: it answers "how many
+//      timeframes agree?", the question that actually separates clean trends from
+//      chop.
+//    · Visualisation: gradient candle colouring + a bottom confluence ribbon +
+//      a compact per-TF direction table.
+//
+//  PARAMETERS    factor · ATR period · 3 higher timeframes · entry threshold
+//  ALERTS        Confluence flips bullish / bearish (≥ threshold)
+//  LIMITATIONS   Choose higher TFs above the chart TF; equal TFs add no info.
+// ═══════════════════════════════════════════════════════════════════════════
+//@version=6
+indicator("MTF Supertrend Confluence [Vantrade]", shorttitle="MTF-ST", overlay=true)
+
+// ── Inputs ──────────────────────────────────────────────────────────────────
+factor = input.float(3.0, "Factor", step=0.5, group="Supertrend")
+atrLen = input.int(10, "ATR Period", minval=1, group="Supertrend")
+tf2 = input.timeframe("60",  "TF 2", group="Timeframes")
+tf3 = input.timeframe("240", "TF 3", group="Timeframes")
+tf4 = input.timeframe("D",   "TF 4", group="Timeframes")
+thr = input.int(3, "Bull/Bear Threshold (of 4)", minval=1, maxval=4, group="Signal")
+paint = input.bool(true, "Gradient Candle Colour", group="Style")
+
+// ta.supertrend → direction: -1 uptrend, +1 downtrend. Convert to +1 bull / -1 bear.
+stDir() =>
+    [_st, dir] = ta.supertrend(factor, atrLen)
+    dir < 0 ? 1 : -1
+
+d1 = stDir()
+d2 = request.security(syminfo.tickerid, tf2, stDir(), lookahead=barmerge.lookahead_off)
+d3 = request.security(syminfo.tickerid, tf3, stDir(), lookahead=barmerge.lookahead_off)
+d4 = request.security(syminfo.tickerid, tf4, stDir(), lookahead=barmerge.lookahead_off)
+
+bulls = (d1>0?1:0) + (d2>0?1:0) + (d3>0?1:0) + (d4>0?1:0)   // 0..4
+score = bulls                                                // bullish count
+
+// ── Gradient candle colouring ────────────────────────────────────────────────
+barCol = color.from_gradient(score, 0, 4, color.new(#f85149, 0), color.new(#3fb950, 0))
+barcolor(paint ? barCol : na)
+
+// ── Bottom confluence ribbon ─────────────────────────────────────────────────
+plot(score, "Confluence", color=color.new(barCol, 0), display=display.data_window)
+bgcolor(color.new(barCol, 88))
+
+// ── Per-TF direction table ───────────────────────────────────────────────────
+var table t = table.new("top_right", 2, 5, border_width=1, border_color=color.new(color.gray,70))
+arrow(d) => d > 0 ? "▲" : "▼"
+dcol(d)  => d > 0 ? color.new(#3fb950,0) : color.new(#f85149,0)
+row(r, k, d) =>
+    table.cell(t, 0, r, k, text_color=color.new(color.gray,0), text_size=size.small, bgcolor=color.new(#161b22,0))
+    table.cell(t, 1, r, arrow(d), text_color=dcol(d), text_size=size.small, bgcolor=color.new(#161b22,0))
+
+if barstate.islast
+    table.cell(t,0,0,"Confluence", text_color=color.white, text_size=size.small, bgcolor=color.new(#21262d,0))
+    table.cell(t,1,0,str.tostring(score)+"/4", text_color=color.white, text_size=size.small, bgcolor=color.new(#21262d,0))
+    row(1, "Chart", d1)
+    row(2, tf2, d2)
+    row(3, tf3, d3)
+    row(4, tf4, d4)
+
+// ── Alerts on confluence flip ────────────────────────────────────────────────
+bullFlip = ta.crossover(score, thr - 0.5)
+bearFlip = ta.crossunder(score, (4 - thr) + 0.5)
+plotshape(bullFlip, "Bull Confluence", shape.triangleup,   location.bottom, color.new(#3fb950,0), size=size.tiny)
+plotshape(bearFlip, "Bear Confluence", shape.triangledown, location.top,    color.new(#f85149,0), size=size.tiny)
+alertcondition(bullFlip, "Bullish Confluence", "MTF Supertrend confluence turned bullish")
+alertcondition(bearFlip, "Bearish Confluence", "MTF Supertrend confluence turned bearish")
+if (bullFlip or bearFlip) and barstate.isconfirmed
+    alert('{"ticker":"' + syminfo.ticker + '","confluence":"' + (bullFlip?"BULL":"BEAR") + '","score":' + str.tostring(score) + '}', alert.freq_once_per_bar_close)

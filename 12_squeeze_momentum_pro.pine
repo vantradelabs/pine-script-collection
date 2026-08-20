@@ -1,0 +1,80 @@
+// ═══════════════════════════════════════════════════════════════════════════
+//  SQUEEZE MOMENTUM PRO  ·  Vantrade  ·  Pine Script v6
+// ───────────────────────────────────────────────────────────────────────────
+//  WHAT IT DOES
+//    The TTM-Squeeze concept rebuilt: detects when Bollinger Bands contract
+//    inside the Keltner Channel (a volatility "squeeze" — energy coiling), and
+//    pairs it with a linear-regression momentum histogram so you see both WHEN
+//    the market is compressed and WHICH WAY it is likely to release.
+//
+//  WHY IT IS DIFFERENT
+//    · Three squeeze tiers (wide / normal / tight) instead of binary on/off, so
+//      you can gauge how coiled the spring really is.
+//    · A "squeeze-fired" marker on the exact bar compression releases — the
+//      tradable event most versions leave you to eyeball.
+//    · Visualisation: 4-colour momentum histogram (rising/falling × +/−) plus a
+//      zero-line squeeze dot graded by tier.
+//
+//  PARAMETERS    BB length/mult · KC length/mult · momentum length
+//  ALERTS        Squeeze fired (long/short bias), momentum flip
+//  LIMITATIONS   Squeeze tells you energy is building, not direction — read the
+//                histogram colour for the release bias.
+// ═══════════════════════════════════════════════════════════════════════════
+//@version=6
+indicator("Squeeze Momentum Pro [Vantrade]", shorttitle="SQZ-PRO", overlay=false)
+
+// ── Inputs ──────────────────────────────────────────────────────────────────
+bbLen  = input.int(20, "BB Length", group="Bollinger")
+bbMult = input.float(2.0, "BB Mult", step=0.1, group="Bollinger")
+kcLen  = input.int(20, "KC Length", group="Keltner")
+kcMult = input.float(1.5, "KC Mult", step=0.1, group="Keltner")
+kcTight= input.float(1.0, "KC Tight Mult", step=0.1, group="Keltner", tooltip="Inner Keltner for the 'tight squeeze' tier.")
+momLen = input.int(20, "Momentum Length", group="Momentum")
+
+// ── Bollinger / Keltner ──────────────────────────────────────────────────────
+basis = ta.sma(close, bbLen)
+dev   = bbMult * ta.stdev(close, bbLen)
+upBB  = basis + dev
+loBB  = basis - dev
+
+ma    = ta.sma(close, kcLen)
+rng   = ta.sma(ta.tr(true), kcLen)
+upKC  = ma + rng * kcMult
+loKC  = ma - rng * kcMult
+upKCt = ma + rng * kcTight
+loKCt = ma - rng * kcTight
+upKCw = ma + rng * (kcMult * 1.5)
+loKCw = ma - rng * (kcMult * 1.5)
+
+sqzTight  = loBB > loKCt and upBB < upKCt
+sqzNormal = loBB > loKC  and upBB < upKC and not sqzTight
+sqzWide   = loBB > loKCw and upBB < upKCw and not sqzNormal and not sqzTight
+sqzOn     = loBB > loKC and upBB < upKC
+sqzFired  = not sqzOn and sqzOn[1]                         // released this bar
+
+// ── Momentum (linreg of price vs midline) ────────────────────────────────────
+midHL = math.avg(ta.highest(high, momLen), ta.lowest(low, momLen))
+src   = close - math.avg(midHL, ta.sma(close, momLen))
+mom   = ta.linreg(src, momLen, 0)
+
+// 4-colour histogram
+momUp   = mom >= 0
+rising  = mom >= nz(mom[1])
+hCol = momUp ? (rising ? color.new(#3fb950,0) : color.new(#2dd4bf,30))
+             : (rising ? color.new(#f59e0b,30) : color.new(#f85149,0))
+plot(mom, "Momentum", color=hCol, style=plot.style_columns)
+
+// ── Zero-line squeeze dot, graded by tier ────────────────────────────────────
+dotCol = sqzTight ? color.new(#f85149,0) : sqzNormal ? color.new(#f59e0b,0) : sqzWide ? color.new(#a78bfa,0) : color.new(color.gray,0)
+plot(0, "Squeeze", color=dotCol, style=plot.style_circles, linewidth=3)
+
+// release marker with bias
+plotshape(sqzFired and momUp,  "Fired Long",  shape.triangleup,   location.bottom, color.new(#3fb950,0), size=size.small)
+plotshape(sqzFired and not momUp,"Fired Short",shape.triangledown, location.top,    color.new(#f85149,0), size=size.small)
+
+// ── Alerts ───────────────────────────────────────────────────────────────────
+momFlip = ta.cross(mom, 0)
+alertcondition(sqzFired, "Squeeze Fired", "Squeeze released — energy expanding")
+alertcondition(momFlip,  "Momentum Flip", "Momentum crossed zero")
+if sqzFired and barstate.isconfirmed
+    alert('{"ticker":"' + syminfo.ticker + '","tf":"' + timeframe.period + '","event":"SQUEEZE_FIRED","bias":"' + (momUp?"LONG":"SHORT") + '","mom":' + str.tostring(mom,"#.000") + '}', alert.freq_once_per_bar_close)

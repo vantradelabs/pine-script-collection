@@ -1,0 +1,147 @@
+// ═══════════════════════════════════════════════════════════════════════════
+//  MARKET REGIME DASHBOARD  ·  Vantrade  ·  Pine Script v6
+// ───────────────────────────────────────────────────────────────────────────
+//  WHAT IT DOES
+//    A single corner panel that answers the only question that matters before
+//    you pick a strategy: "what kind of market am I in, right now, across
+//    timeframes?" It grades four orthogonal dimensions and a composite verdict:
+//      · TREND     — ADX strength + DI direction
+//      · MOMENTUM  — RSI z-score (how stretched, statistically)
+//      · VOLATILITY— ATR percentile-rank (calm vs expansion)
+//      · LOCATION  — price vs 200-EMA (premium / discount)
+//    …evaluated on three timeframes you choose, then fused into one regime label.
+//
+//  WHY IT IS DIFFERENT
+//    · It is descriptive, not predictive — it tells you whether to deploy a
+//      trend system or a mean-reversion system, the decision traders skip.
+//    · Momentum uses a true z-score of RSI (percentile context), not a raw level.
+//    · MTF reads are pulled with lookahead OFF — honest, non-repainting.
+//    · Visualisation: a heat-graded table; each cell colours green→red by score,
+//      so the regime is readable in under a second.
+//
+//  PARAMETERS    three timeframes · ADX/RSI/EMA lengths · table position
+//  ALERTS        Regime flip (trend↔range), strong-trend onset
+//  LIMITATIONS   Higher TFs only update when their bar closes (by design).
+// ═══════════════════════════════════════════════════════════════════════════
+//@version=6
+indicator("Market Regime Dashboard [Vantrade]", shorttitle="REGIME", overlay=true)
+
+// ── Inputs ──────────────────────────────────────────────────────────────────
+tf1 = input.timeframe("",    "TF 1 (chart)", group="Timeframes")
+tf2 = input.timeframe("60",  "TF 2",          group="Timeframes")
+tf3 = input.timeframe("240", "TF 3",          group="Timeframes")
+adxLen = input.int(14, "ADX Length",  group="Lengths")
+rsiLen = input.int(14, "RSI Length",  group="Lengths")
+emaLen = input.int(200,"Trend EMA",   group="Lengths")
+volLk  = input.int(200,"Vol Lookback",group="Lengths")
+pos    = input.string("top_right", "Panel Position", options=["top_right","top_left","bottom_right","bottom_left"])
+
+// ── Per-timeframe metric engine (returns a 0..100 score per dimension) ────────
+adxVal() =>
+    [di_plus, di_minus, adx] = ta.dmi(adxLen, adxLen)
+    [adx, di_plus - di_minus]
+
+regimeMetrics() =>
+    [adx, diDir]  = adxVal()
+    rsi           = ta.rsi(close, rsiLen)
+    rsiZ          = (rsi - ta.sma(rsi, 100)) / math.max(ta.stdev(rsi, 100), 1e-6)
+    volR          = ta.percentrank(ta.atr(14), volLk)
+    ema           = ta.ema(close, emaLen)
+    loc           = (close - ema) / ema * 100
+    [adx, diDir, rsi, rsiZ, volR, loc]
+
+[adx1, dir1, rsi1, z1, vol1, loc1] = request.security(syminfo.tickerid, tf1, regimeMetrics(), lookahead=barmerge.lookahead_off)
+[adx2, dir2, rsi2, z2, vol2, loc2] = request.security(syminfo.tickerid, tf2, regimeMetrics(), lookahead=barmerge.lookahead_off)
+[adx3, dir3, rsi3, z3, vol3, loc3] = request.security(syminfo.tickerid, tf3, regimeMetrics(), lookahead=barmerge.lookahead_off)
+
+// ── Scoring helpers → text + heat colour ─────────────────────────────────────
+heat(score) =>  // score 0..100 → green(high) … red(low)
+    color.from_gradient(score, 0, 100, color.new(#f85149, 20), color.new(#3fb950, 20))
+
+trendCell(adx, dir) =>
+    s   = math.min(100, adx / 40 * 100)
+    txt = (adx < 18 ? "Range" : adx < 28 ? "Weak" : adx < 40 ? "Trend" : "Strong") + " " + (dir >= 0 ? "▲" : "▼")
+    [txt, dir >= 0 ? heat(s) : heat(100 - s) , s]
+
+momCell(rsi, z) =>
+    txt = str.tostring(rsi, "#") + "  z" + str.tostring(z, "#.0")
+    // centred: extreme stretch (|z|>2) flagged amber, neutral green
+    s = 100 - math.min(100, math.abs(z) / 2.5 * 100)
+    [txt, math.abs(z) > 2 ? color.new(#f59e0b, 20) : heat(s)]
+
+volCell(volR) =>
+    txt = (volR < 30 ? "Calm" : volR < 70 ? "Normal" : "Expansion") + " " + str.tostring(volR, "#") + "%"
+    [txt, color.from_gradient(volR, 0, 100, color.new(#2dd4bf, 30), color.new(#f59e0b, 20))]
+
+locCell(loc) =>
+    txt = (loc >= 0 ? "Premium +" : "Discount ") + str.tostring(loc, "#.0") + "%"
+    [txt, loc >= 0 ? color.new(#3fb950, 30) : color.new(#f85149, 30)]
+
+// ── Composite verdict (chart TF) ─────────────────────────────────────────────
+trending = adx1 >= 25
+verdict  = trending ? (dir1 >= 0 ? "DEPLOY: Trend-Long" : "DEPLOY: Trend-Short") : "DEPLOY: Mean-Reversion"
+verdictCol = trending ? (dir1 >= 0 ? color.new(#3fb950, 0) : color.new(#f85149, 0)) : color.new(#a78bfa, 0)
+
+// ── Build the table ──────────────────────────────────────────────────────────
+var table t = table.new(pos, 5, 6, border_width=1, border_color=color.new(color.gray, 70))
+
+hdr = color.new(#21262d, 0)
+lbl = color.new(#161b22, 0)
+cell(col, row, txt, bg) => table.cell(t, col, row, txt, text_color=color.white, text_size=size.small, bgcolor=bg)
+
+if barstate.islast
+    // header row
+    cell(0, 0, "Metric", hdr)
+    cell(1, 0, "TF1", hdr)
+    cell(2, 0, "TF2", hdr)
+    cell(3, 0, "TF3", hdr)
+    cell(4, 0, "REGIME", hdr)
+
+    [tt1, tc1, _ts1] = trendCell(adx1, dir1)
+    [tt2, tc2, _ts2] = trendCell(adx2, dir2)
+    [tt3, tc3, _ts3] = trendCell(adx3, dir3)
+    cell(0, 1, "Trend", lbl)
+    cell(1, 1, tt1, tc1)
+    cell(2, 1, tt2, tc2)
+    cell(3, 1, tt3, tc3)
+
+    [mt1, mc1] = momCell(rsi1, z1)
+    [mt2, mc2] = momCell(rsi2, z2)
+    [mt3, mc3] = momCell(rsi3, z3)
+    cell(0, 2, "Momentum", lbl)
+    cell(1, 2, mt1, mc1)
+    cell(2, 2, mt2, mc2)
+    cell(3, 2, mt3, mc3)
+
+    [vt1, vc1] = volCell(vol1)
+    [vt2, vc2] = volCell(vol2)
+    [vt3, vc3] = volCell(vol3)
+    cell(0, 3, "Volatility", lbl)
+    cell(1, 3, vt1, vc1)
+    cell(2, 3, vt2, vc2)
+    cell(3, 3, vt3, vc3)
+
+    [lt1, lc1] = locCell(loc1)
+    [lt2, lc2] = locCell(loc2)
+    [lt3, lc3] = locCell(loc3)
+    cell(0, 4, "Location", lbl)
+    cell(1, 4, lt1, lc1)
+    cell(2, 4, lt2, lc2)
+    cell(3, 4, lt3, lc3)
+
+    // verdict cell spanning the regime column
+    table.cell(t, 4, 1, verdict, text_color=color.white, text_size=size.normal, bgcolor=verdictCol)
+    table.merge_cells(t, 4, 1, 4, 4)
+
+    cell(0, 5, "TFs", lbl)
+    cell(1, 5, tf1 == "" ? timeframe.period : tf1, lbl)
+    cell(2, 5, tf2, lbl)
+    cell(3, 5, tf3, lbl)
+
+// ── Alerts: regime flip ──────────────────────────────────────────────────────
+var bool wasTrending = na
+flip = not na(wasTrending) and wasTrending != trending
+wasTrending := trending
+alertcondition(ta.crossover(adx1, 25), "Trend Onset", "ADX crossed 25 — trend regime starting")
+if flip and barstate.isconfirmed
+    alert('{"ticker":"' + syminfo.ticker + '","regime":"' + (trending ? "TREND" : "RANGE") + '","verdict":"' + verdict + '"}', alert.freq_once_per_bar_close)

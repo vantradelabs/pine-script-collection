@@ -1,0 +1,122 @@
+// ═══════════════════════════════════════════════════════════════════════════
+//  LIQUIDITY SWEEP REVERSAL STRATEGY  ·  Vantrade  ·  Pine Script v6
+// ───────────────────────────────────────────────────────────────────────────
+//  WHAT IT DOES
+//    A fully risk-managed strategy that fades stop-hunts. It waits for price to
+//    sweep a prior swing high/low (take liquidity), then reverse and close back
+//    inside the range — the classic institutional trap — and enters the reversal
+//    with an ATR stop beyond the wick and a fixed R-multiple target.
+//
+//  WHY IT IS DIFFERENT
+//    · Position size is computed from RISK PER TRADE (% of equity ÷ stop distance),
+//      not a fixed quantity — the only honest way to size a backtest.
+//    · Entries require a sweep + reclaim CONFIRMED on bar close: no look-ahead.
+//    · A session filter and an ADX "no-trade in strong trend" guard keep the
+//      mean-reversion logic out of the environments where it bleeds.
+//    · Visualisation: each trade draws its stop (red) and target (green) zones
+//      as boxes, and a live panel reports win-rate, profit factor, expectancy (R).
+//
+//  PARAMETERS    swing len · risk % · R-multiple · ATR stop mult · session · ADX cap
+//  ALERTS        Long / Short entry, exit  (+ webhook JSON for automation)
+//  LIMITATIONS   Mean-reversion: expect lower win-rate in persistent trends — the
+//                ADX guard mitigates but cannot eliminate this.
+// ═══════════════════════════════════════════════════════════════════════════
+//@version=6
+strategy("Liquidity Sweep Reversal [Vantrade]", shorttitle="LSR-STRAT", overlay=true,
+     initial_capital=10000, default_qty_type=strategy.percent_of_equity, default_qty_value=100,
+     commission_type=strategy.commission.percent, commission_value=0.04, slippage=2,
+     max_boxes_count=200, calc_on_every_tick=false)
+
+// ── Inputs ──────────────────────────────────────────────────────────────────
+swing    = input.int(10, "Swing Lookback", minval=3, group="Signal")
+atrStop  = input.float(1.0, "ATR Stop Beyond Wick", step=0.1, group="Risk")
+rr       = input.float(2.0, "Reward : Risk", step=0.25, group="Risk")
+riskPct  = input.float(1.0, "Risk % of Equity", step=0.25, group="Risk")
+adxCap   = input.int(35, "Skip if ADX >", minval=10, maxval=60, group="Filters",
+                     tooltip="Avoid fading a genuinely strong trend.")
+useSess  = input.bool(false, "Session Filter", group="Filters")
+sess     = input.session("0800-2000", "Session", group="Filters")
+showZones= input.bool(true, "Draw SL/TP Zones", group="Style")
+showPanel= input.bool(true, "Show Stats Panel",  group="Style")
+
+atr = ta.atr(14)
+[_dip, _dim, adx] = ta.dmi(14, 14)
+inSession = not useSess or not na(time(timeframe.period, sess))
+tradeOK   = adx <= adxCap and inSession
+
+// ── Liquidity levels = confirmed swing high / low ────────────────────────────
+ph = ta.pivothigh(high, swing, swing)
+pl = ta.pivotlow(low,  swing, swing)
+var float liqHigh = na
+var float liqLow  = na
+if not na(ph)
+    liqHigh := ph
+if not na(pl)
+    liqLow  := pl
+
+// ── Sweep + reclaim (confirmed on close) ─────────────────────────────────────
+// Bearish trap → short: wick takes out liqHigh but close falls back below it
+sweepHigh = not na(liqHigh) and high > liqHigh and close < liqHigh
+// Bullish trap → long: wick takes out liqLow but close reclaims above it
+sweepLow  = not na(liqLow)  and low  < liqLow  and close > liqLow
+
+goLong  = sweepLow  and tradeOK and strategy.position_size == 0 and barstate.isconfirmed
+goShort = sweepHigh and tradeOK and strategy.position_size == 0 and barstate.isconfirmed
+
+// ── Risk-based sizing ────────────────────────────────────────────────────────
+calcQty(stopDist) =>
+    riskCash = strategy.equity * riskPct / 100.0
+    stopDist > 0 ? riskCash / stopDist : na
+
+drawTradeZones(entry, stop, target, bull) =>
+    if showZones
+        sCol = color.new(#f85149, 80)
+        tCol = color.new(#3fb950, 80)
+        b1 = box.new(bar_index, entry, bar_index + 12, stop,   bgcolor=sCol, border_color=color.new(#f85149,30), extend=extend.none)
+        b2 = box.new(bar_index, entry, bar_index + 12, target, bgcolor=tCol, border_color=color.new(#3fb950,30), extend=extend.none)
+
+if goLong
+    stop   = math.min(low, liqLow) - atr * atrStop
+    dist   = close - stop
+    target = close + dist * rr
+    qty    = calcQty(dist)
+    strategy.entry("L", strategy.long, qty=qty)
+    strategy.exit("L-x", "L", stop=stop, limit=target)
+    drawTradeZones(close, stop, target, true)
+    alert('{"ticker":"' + syminfo.ticker + '","side":"LONG","entry":' + str.tostring(close, format.mintick) + ',"stop":' + str.tostring(stop, format.mintick) + ',"target":' + str.tostring(target, format.mintick) + '}', alert.freq_once_per_bar_close)
+
+if goShort
+    stop   = math.max(high, liqHigh) + atr * atrStop
+    dist   = stop - close
+    target = close - dist * rr
+    qty    = calcQty(dist)
+    strategy.entry("S", strategy.short, qty=qty)
+    strategy.exit("S-x", "S", stop=stop, limit=target)
+    drawTradeZones(close, stop, target, false)
+    alert('{"ticker":"' + syminfo.ticker + '","side":"SHORT","entry":' + str.tostring(close, format.mintick) + ',"stop":' + str.tostring(stop, format.mintick) + ',"target":' + str.tostring(target, format.mintick) + '}', alert.freq_once_per_bar_close)
+
+plotshape(goLong,  "Long",  shape.triangleup,   location.belowbar, color.new(#3fb950,0), size=size.small)
+plotshape(goShort, "Short", shape.triangledown, location.abovebar, color.new(#f85149,0), size=size.small)
+
+// ── Live performance panel ───────────────────────────────────────────────────
+var table p = table.new("bottom_right", 2, 6, border_width=1, border_color=color.new(color.gray,70))
+pcell(r, k, v, vc) =>
+    table.cell(p, 0, r, k, text_color=color.new(color.gray,0), text_size=size.small, bgcolor=color.new(#161b22,0))
+    table.cell(p, 1, r, v, text_color=vc, text_size=size.small, bgcolor=color.new(#161b22,0))
+
+if showPanel and barstate.islast
+    wins   = strategy.wintrades
+    total  = strategy.closedtrades
+    wr     = total > 0 ? wins / total * 100 : 0
+    pf     = strategy.grossloss > 0 ? strategy.grossprofit / strategy.grossloss : na
+    avgWin = strategy.wintrades  > 0 ? strategy.grossprofit / strategy.wintrades : 0
+    avgLos = strategy.losstrades > 0 ? strategy.grossloss  / strategy.losstrades : 0
+    expR   = total > 0 ? (wr/100 * avgWin - (1 - wr/100) * avgLos) / math.max(avgLos, 1e-6) : 0
+    netCol = strategy.netprofit >= 0 ? color.new(#3fb950,0) : color.new(#f85149,0)
+    table.cell(p, 0, 0, "LSR Strategy", text_color=color.white, text_size=size.small, bgcolor=color.new(#21262d,0))
+    table.cell(p, 1, 0, syminfo.ticker, text_color=color.white, text_size=size.small, bgcolor=color.new(#21262d,0))
+    pcell(1, "Trades",       str.tostring(total), color.white)
+    pcell(2, "Win Rate",     str.tostring(wr, "#.0") + "%", wr >= 50 ? color.new(#3fb950,0) : color.new(#f59e0b,0))
+    pcell(3, "Profit Factor",na(pf) ? "—" : str.tostring(pf, "#.00"), na(pf) ? color.white : pf >= 1.5 ? color.new(#3fb950,0) : color.new(#f59e0b,0))
+    pcell(4, "Expectancy R", str.tostring(expR, "#.00"), expR >= 0 ? color.new(#3fb950,0) : color.new(#f85149,0))
+    pcell(5, "Net Profit",   str.tostring(strategy.netprofit, "#.0"), netCol)

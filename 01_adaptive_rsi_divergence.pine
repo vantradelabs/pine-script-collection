@@ -1,0 +1,134 @@
+// ═══════════════════════════════════════════════════════════════════════════
+//  ADAPTIVE RSI DIVERGENCE ENGINE  ·  Vantrade  ·  Pine Script v6
+// ───────────────────────────────────────────────────────────────────────────
+//  WHAT IT DOES
+//    A volatility-adaptive RSI that (1) re-scales its overbought/oversold
+//    thresholds to the *current* volatility regime via an ATR-percentile rank,
+//    and (2) auto-detects BOTH regular and hidden divergences using confirmed
+//    pivots — never on the live bar, so signals do not repaint.
+//
+//  WHY IT IS DIFFERENT
+//    · Thresholds breathe with the market (percentile-ranked ATR), instead of
+//      the static 70/30 every clone uses.
+//    · Divergences are validated by pivot CONFIRMATION (pivR bars to the right),
+//      so what you backtest is what you trade.
+//    · Visualisation: a gradient OB/OS band whose opacity scales with how
+//      stretched RSI is — a heat cue, not just a line.
+//
+//  PARAMETERS    rsiLen · volatility lookback · pivot legs · divergence range
+//  ALERTS        Bull/Bear Regular, Bull/Bear Hidden  (+ webhook JSON)
+//  LIMITATIONS   Needs ~`adaptLen` bars of history to seat the percentile rank.
+// ═══════════════════════════════════════════════════════════════════════════
+//@version=6
+indicator("Adaptive RSI Divergence Engine [Vantrade]", shorttitle="ARSI-DIV", overlay=false, max_lines_count=500, max_labels_count=500)
+
+// ── Inputs ──────────────────────────────────────────────────────────────────
+grpC = "Core"
+rsiLen   = input.int(14,  "RSI Length",            minval=2,  group=grpC)
+src      = input.source(close, "Source",            group=grpC)
+adaptLen = input.int(250, "Volatility Lookback",    minval=50, group=grpC,
+                     tooltip="Window for ranking current ATR against its own history.")
+bandMin  = input.int(8,   "Min Threshold Offset",   minval=1, maxval=25, group=grpC,
+                     tooltip="OB/OS offset from 50 in the calmest regime.")
+bandMax  = input.int(28,  "Max Threshold Offset",   minval=5, maxval=45, group=grpC,
+                     tooltip="OB/OS offset from 50 in the most volatile regime.")
+
+grpD = "Divergence"
+showReg  = input.bool(true,  "Regular Divergence", group=grpD)
+showHid  = input.bool(true,  "Hidden Divergence",  group=grpD)
+pivL     = input.int(5, "Pivot Left",  minval=1, group=grpD)
+pivR     = input.int(5, "Pivot Right", minval=1, group=grpD)
+rngMax   = input.int(60, "Max Pivot Distance", minval=5, group=grpD)
+rngMin   = input.int(5,  "Min Pivot Distance", minval=1, group=grpD)
+
+// ── Adaptive thresholds ──────────────────────────────────────────────────────
+rsi     = ta.rsi(src, rsiLen)
+atr     = ta.atr(14)
+volRank = ta.percentrank(atr, adaptLen)                 // 0..100 vs own history
+offset  = bandMin + (bandMax - bandMin) * volRank / 100.0
+obLvl   = 50 + offset
+osLvl   = 50 - offset
+
+// ── Plot RSI + adaptive gradient band ────────────────────────────────────────
+plot(rsi, "RSI", color=color.new(#2dd4bf, 0), linewidth=2)
+plot(50, "Mid", color=color.new(color.gray, 60))
+obP  = plot(obLvl, "OB", color=color.new(#f85149, 55))
+osP  = plot(osLvl, "OS", color=color.new(#3fb950, 55))
+rsiP = plot(rsi, display=display.none)
+stretchUp = math.max(0.0, rsi - obLvl)                  // overshoot drives opacity
+stretchDn = math.max(0.0, osLvl - rsi)
+fill(rsiP, obP, color=color.new(#f85149, math.max(0, 90 - stretchUp * 6)))
+fill(rsiP, osP, color=color.new(#3fb950, math.max(0, 90 - stretchDn * 6)))
+
+// ── Persistent pivot state (declare BEFORE use) ──────────────────────────────
+var float prevPLrsi   = na    // previous low-pivot RSI value
+var int   prevPLbar   = na    // its bar_index
+var float prevPLprice = na    // its price (low)
+var float prevPHrsi   = na
+var int   prevPHbar   = na
+var float prevPHprice = na
+
+ph = ta.pivothigh(rsi, pivL, pivR)
+pl = ta.pivotlow(rsi,  pivL, pivR)
+
+inRange(b) =>
+    d = bar_index - b
+    d >= rngMin and d <= rngMax
+
+bullReg = false
+bullHid = false
+bearReg = false
+bearHid = false
+
+// ── Low pivots → bullish divergences ─────────────────────────────────────────
+if not na(pl)
+    pbar  = bar_index - pivR
+    pLow  = low[pivR]
+    if not na(prevPLrsi) and inRange(prevPLbar)
+        if showReg and pLow < prevPLprice and pl > prevPLrsi      // price LL, RSI HL
+            bullReg := true
+        if showHid and pLow > prevPLprice and pl < prevPLrsi      // price HL, RSI LL
+            bullHid := true
+    if bullReg or bullHid
+        col = bullReg ? color.new(#3fb950, 0) : color.new(#3fb950, 45)
+        line.new(prevPLbar, prevPLrsi, pbar, pl, color=col, width=2)
+        label.new(pbar, pl, bullReg ? "Bull" : "H-Bull", style=label.style_label_up,
+                  color=col, textcolor=color.white, size=size.tiny)
+    prevPLrsi   := pl
+    prevPLbar   := pbar
+    prevPLprice := pLow
+
+// ── High pivots → bearish divergences ────────────────────────────────────────
+if not na(ph)
+    pbar  = bar_index - pivR
+    pHigh = high[pivR]
+    if not na(prevPHrsi) and inRange(prevPHbar)
+        if showReg and pHigh > prevPHprice and ph < prevPHrsi     // price HH, RSI LH
+            bearReg := true
+        if showHid and pHigh < prevPHprice and ph > prevPHrsi     // price LH, RSI HH
+            bearHid := true
+    if bearReg or bearHid
+        col = bearReg ? color.new(#f85149, 0) : color.new(#f85149, 45)
+        line.new(prevPHbar, prevPHrsi, pbar, ph, color=col, width=2)
+        label.new(pbar, ph, bearReg ? "Bear" : "H-Bear", style=label.style_label_down,
+                  color=col, textcolor=color.white, size=size.tiny)
+    prevPHrsi   := ph
+    prevPHbar   := pbar
+    prevPHprice := pHigh
+
+// ── Alerts (webhook-ready JSON) ──────────────────────────────────────────────
+payload(kind) =>
+    '{"ticker":"' + syminfo.ticker + '","tf":"' + timeframe.period +
+      '","signal":"' + kind + '","rsi":' + str.tostring(rsi, "#.0") + '}'
+
+if bullReg
+    alert(payload("BULL_REGULAR"), alert.freq_once_per_bar_close)
+if bearReg
+    alert(payload("BEAR_REGULAR"), alert.freq_once_per_bar_close)
+if bullHid
+    alert(payload("BULL_HIDDEN"), alert.freq_once_per_bar_close)
+if bearHid
+    alert(payload("BEAR_HIDDEN"), alert.freq_once_per_bar_close)
+
+alertcondition(bullReg or bullHid, "Any Bullish Divergence", "ARSI bullish divergence")
+alertcondition(bearReg or bearHid, "Any Bearish Divergence", "ARSI bearish divergence")

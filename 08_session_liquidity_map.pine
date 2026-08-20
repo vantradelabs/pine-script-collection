@@ -1,0 +1,115 @@
+// ═══════════════════════════════════════════════════════════════════════════
+//  SESSION LIQUIDITY MAP  ·  Vantrade  ·  Pine Script v6
+// ───────────────────────────────────────────────────────────────────────────
+//  WHAT IT DOES
+//    Maps the three macro trading sessions (Asia / London / New York), draws each
+//    one's developing range as a box, and tracks the resting liquidity at the
+//    prior session highs & lows — then flags the exact bar where price SWEEPS that
+//    liquidity (the stop-run that precedes most intraday reversals).
+//
+//  WHY IT IS DIFFERENT
+//    · Sessions are real timezone windows (exchange-time aware), not fixed UTC
+//      offsets that drift with DST.
+//    · Liquidity lines extend forward and are DELETED on the bar they are swept,
+//      so the chart always shows only live, untaken liquidity.
+//    · Visualisation: translucent session boxes (colour-coded) + dashed liquidity
+//      rails + a ✸ marker on the sweep bar.
+//
+//  PARAMETERS    3 session windows + colours · timezone · show ranges/liquidity
+//  ALERTS        Asia/London/NY high or low swept
+//  LIMITATIONS   Intended for intraday charts (≤4H); on daily+ sessions collapse.
+// ═══════════════════════════════════════════════════════════════════════════
+//@version=6
+indicator("Session Liquidity Map [Vantrade]", shorttitle="SESS-LIQ", overlay=true, max_boxes_count=300, max_lines_count=300, max_labels_count=300)
+
+// ── Inputs ──────────────────────────────────────────────────────────────────
+tz       = input.string("Asia/Ho_Chi_Minh", "Timezone", group="General")
+showBox  = input.bool(true, "Session Range Boxes", group="General")
+showLiq  = input.bool(true, "Liquidity Rails",     group="General")
+
+asiaT  = input.session("0700-1500", "Asia",   group="Sessions", inline="a")
+asiaC  = input.color(color.new(#a78bfa, 88), "", group="Sessions", inline="a")
+lonT   = input.session("1500-2300", "London", group="Sessions", inline="l")
+lonC   = input.color(color.new(#2dd4bf, 88), "", group="Sessions", inline="l")
+nyT    = input.session("2000-0400", "New York",group="Sessions", inline="n")
+nyC    = input.color(color.new(#f59e0b, 88), "", group="Sessions", inline="n")
+
+// ── Generic session-range engine (returns state via UDT) ─────────────────────
+type Sess
+    string name
+    string spec
+    color  col
+    box    bx
+    line   hiLn
+    line   loLn
+    float  hi
+    float  lo
+    bool   active
+    bool   hiSwept
+    bool   loSwept
+
+newSess(name, spec, col) => Sess.new(name, spec, col, na, na, na, na, na, false, false, false)
+
+var Sess A = newSess("Asia",   asiaT, asiaC)
+var Sess L = newSess("London", lonT,  lonC)
+var Sess N = newSess("NY",     nyT,   nyC)
+
+isIn(spec) => not na(time(timeframe.period, spec, tz))
+
+processSess(Sess s) =>
+    inNow = isIn(s.spec)
+    started = inNow and not s.active
+    ended   = not inNow and s.active
+
+    if started
+        // open a new session range
+        s.hi := high
+        s.lo := low
+        s.active := true
+        s.hiSwept := false
+        s.loSwept := false
+        if showBox
+            s.bx := box.new(bar_index, high, bar_index, low, border_color=color.new(s.col, 30), bgcolor=s.col)
+
+    if inNow
+        s.hi := math.max(s.hi, high)
+        s.lo := math.min(s.lo, low)
+        if showBox and not na(s.bx)
+            box.set_top(s.bx, s.hi)
+            box.set_bottom(s.bx, s.lo)
+            box.set_right(s.bx, bar_index)
+
+    if ended
+        s.active := false
+        // freeze liquidity rails at the session extremes
+        if showLiq
+            s.hiLn := line.new(bar_index, s.hi, bar_index + 50, s.hi, color=color.new(s.col, 0), style=line.style_dashed, extend=extend.right)
+            s.loLn := line.new(bar_index, s.lo, bar_index + 50, s.lo, color=color.new(s.col, 0), style=line.style_dashed, extend=extend.right)
+            label.new(bar_index, s.hi, s.name + " H", style=label.style_label_left, color=color.new(s.col,20), textcolor=color.white, size=size.tiny)
+
+    // sweep detection on the frozen rails
+    sweptHi = false
+    sweptLo = false
+    if not s.active and not na(s.hiLn) and not s.hiSwept and high > s.hi and close < s.hi
+        s.hiSwept := true
+        sweptHi := true
+        line.delete(s.hiLn)
+    if not s.active and not na(s.loLn) and not s.loSwept and low < s.lo and close > s.lo
+        s.loSwept := true
+        sweptLo := true
+        line.delete(s.loLn)
+    [sweptHi, sweptLo]
+
+[aH, aL] = processSess(A)
+[lH, lL] = processSess(L)
+[nH, nL] = processSess(N)
+
+anySweep = aH or aL or lH or lL or nH or nL
+plotshape(anySweep, "Sweep", shape.xcross, location.belowbar, color.new(#f85149,0), size=size.tiny)
+
+// ── Alerts ───────────────────────────────────────────────────────────────────
+alertcondition(aH or lH or nH, "Session High Swept", "A session high was swept")
+alertcondition(aL or lL or nL, "Session Low Swept",  "A session low was swept")
+if barstate.isconfirmed and anySweep
+    which = aH?"ASIA_H":aL?"ASIA_L":lH?"LONDON_H":lL?"LONDON_L":nH?"NY_H":"NY_L"
+    alert('{"ticker":"' + syminfo.ticker + '","sweep":"' + which + '","price":' + str.tostring(close, format.mintick) + '}', alert.freq_once_per_bar_close)

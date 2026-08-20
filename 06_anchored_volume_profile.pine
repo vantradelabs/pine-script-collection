@@ -1,0 +1,124 @@
+// ═══════════════════════════════════════════════════════════════════════════
+//  ANCHORED VOLUME PROFILE  ·  Vantrade  ·  Pine Script v6
+// ───────────────────────────────────────────────────────────────────────────
+//  WHAT IT DOES
+//    Builds a true volume-by-price histogram over a chosen lookback (or from a
+//    fixed anchor bar) and marks the Point of Control (POC) plus the 70% Value
+//    Area (VAH / VAL) — the price shelves where the most business was done.
+//
+//  WHY IT IS DIFFERENT
+//    · Volume is DISTRIBUTED across each bar's high→low range proportionally
+//      (range-spread), not dumped at the close. That is how exchanges actually
+//      compute a profile; the close-only shortcut every free clone uses is wrong.
+//    · The value area is grown outward from the POC by the standard 70% rule,
+//      bin by bin, instead of a fixed ±1σ approximation.
+//    · Visualisation: horizontal histogram boxes whose length encodes volume;
+//      POC highlighted, value-area bins tinted, naked-of-volume bins faded.
+//
+//  PARAMETERS    lookback · bin count · value-area % · histogram width · side
+//  ALERTS        Price entering Value Area, price rejecting from POC
+//  LIMITATIONS   Recomputed on the last bar only (by design — keeps it light).
+// ═══════════════════════════════════════════════════════════════════════════
+//@version=6
+indicator("Anchored Volume Profile [Vantrade]", shorttitle="AVP", overlay=true, max_boxes_count=500, max_lines_count=10)
+
+// ── Inputs ──────────────────────────────────────────────────────────────────
+lookback = input.int(200, "Lookback Bars", minval=20, group="Profile")
+bins     = input.int(40,  "Price Bins",    minval=10, maxval=200, group="Profile")
+vaPct    = input.float(70, "Value Area %", minval=50, maxval=95, step=5, group="Profile")
+widthPct = input.float(30, "Histogram Width %", minval=5, maxval=90, step=5, group="Style",
+                       tooltip="Max bar length as % of the lookback window width.")
+side     = input.string("Right", "Anchor Side", options=["Right","Left"], group="Style")
+cVA      = input.color(color.new(#2dd4bf, 70), "Value Area", group="Style")
+cOut     = input.color(color.new(#8b949e, 80), "Outside VA",  group="Style")
+cPOC     = input.color(color.new(#f59e0b, 0),  "POC",         group="Style")
+
+vol = na(volume) or volume == 0 ? ta.tr(true) : volume
+
+var array<box> profBoxes = array.new<box>()
+var line pocLine = na
+var line vahLine = na
+var line valLine = na
+
+clearDraw() =>
+    if array.size(profBoxes) > 0
+        for b in profBoxes
+            box.delete(b)
+        array.clear(profBoxes)
+    line.delete(pocLine)
+    line.delete(vahLine)
+    line.delete(valLine)
+
+if barstate.islast
+    clearDraw()
+    // 1) range of the window
+    hi = ta.highest(high, lookback)
+    lo = ta.lowest(low,  lookback)
+    rng = hi - lo
+    if rng > 0
+        binSize = rng / bins
+        binVol  = array.new_float(bins, 0.0)
+        // 2) distribute each bar's volume across the bins it spans
+        for i = 0 to lookback - 1
+            bh = high[i]
+            bl = low[i]
+            bv = vol[i]
+            span = math.max(bh - bl, syminfo.mintick)
+            firstBin = math.max(0,        math.floor((bl - lo) / binSize))
+            lastBin  = math.min(bins - 1, math.floor((bh - lo) / binSize))
+            for b = firstBin to lastBin
+                binLo = lo + b * binSize
+                binHi = binLo + binSize
+                overlap = math.min(bh, binHi) - math.max(bl, binLo)
+                if overlap > 0
+                    array.set(binVol, b, array.get(binVol, b) + bv * overlap / span)
+        // 3) POC + value-area growth (70% rule, outward from POC)
+        totalVol = array.sum(binVol)
+        pocIdx   = array.indexof(binVol, array.max(binVol))
+        vaTarget = totalVol * vaPct / 100.0
+        accum    = array.get(binVol, pocIdx)
+        loIdx    = pocIdx
+        hiIdx    = pocIdx
+        while accum < vaTarget and (loIdx > 0 or hiIdx < bins - 1)
+            below = loIdx > 0 ? array.get(binVol, loIdx - 1) : -1.0
+            above = hiIdx < bins - 1 ? array.get(binVol, hiIdx + 1) : -1.0
+            if above >= below
+                hiIdx += 1
+                accum += math.max(above, 0)
+            else
+                loIdx -= 1
+                accum += math.max(below, 0)
+        // 4) draw histogram
+        maxVol = array.max(binVol)
+        winW   = math.round(lookback * widthPct / 100.0)
+        rightX = bar_index
+        for b = 0 to bins - 1
+            v = array.get(binVol, b)
+            if v > 0
+                binLo = lo + b * binSize
+                binHi = binLo + binSize
+                len = math.round(winW * v / maxVol)
+                x1 = side == "Right" ? rightX - len : rightX - winW
+                x2 = side == "Right" ? rightX       : rightX - winW + len
+                inVA = b >= loIdx and b <= hiIdx
+                col  = b == pocIdx ? cPOC : inVA ? cVA : cOut
+                bx = box.new(x1, binHi, x2, binLo, border_color=color.new(col, 60), bgcolor=col)
+                array.push(profBoxes, bx)
+        // 5) POC / VAH / VAL reference lines
+        pocPrice = lo + (pocIdx + 0.5) * binSize
+        vahPrice = lo + (hiIdx + 1)   * binSize
+        valPrice = lo + loIdx         * binSize
+        pocLine := line.new(rightX - winW, pocPrice, rightX, pocPrice, color=cPOC, width=2, extend=extend.right)
+        vahLine := line.new(rightX - winW, vahPrice, rightX, vahPrice, color=color.new(#2dd4bf,0), style=line.style_dashed, extend=extend.right)
+        valLine := line.new(rightX - winW, valPrice, rightX, valPrice, color=color.new(#2dd4bf,0), style=line.style_dashed, extend=extend.right)
+        label.new(rightX, pocPrice, " POC", style=label.style_label_left, color=color.new(cPOC,0), textcolor=color.white, size=size.tiny)
+
+// ── Alerts (use a lightweight running POC proxy for live alerting) ────────────
+// Approx POC via mode of hlc3 over lookback is heavy; instead alert on VAH/VAL
+// reference held from the last computation through persistent line prices.
+vah = na(vahLine) ? na : line.get_y1(vahLine)
+val = na(valLine) ? na : line.get_y1(valLine)
+poc = na(pocLine) ? na : line.get_y1(pocLine)
+alertcondition(not na(vah) and ta.crossunder(close, vah), "Enter Value Area (top)", "Price entered value area from above")
+alertcondition(not na(val) and ta.crossover(close, val),  "Enter Value Area (bottom)", "Price entered value area from below")
+alertcondition(not na(poc) and (ta.crossover(close, poc) or ta.crossunder(close, poc)), "POC Test", "Price testing Point of Control")

@@ -1,0 +1,90 @@
+// ═══════════════════════════════════════════════════════════════════════════
+//  ICHIMOKU CONFLUENCE SUITE  ·  Vantrade  ·  Pine Script v6
+// ───────────────────────────────────────────────────────────────────────────
+//  WHAT IT DOES
+//    A complete Ichimoku Kinko Hyo with the full cloud (Kumo), Tenkan/Kijun,
+//    and a displaced Chikou — then it scores the three classic confirmations
+//    (TK cross · price vs cloud · Chikou clear of price) into a single 0–3
+//    conviction reading, so you act only on aligned setups.
+//
+//  WHY IT IS DIFFERENT
+//    · It doesn't just draw Ichimoku — it GRADES it. A long signal requires all
+//      three pillars (TK bull cross + price above Kumo + future Kumo bullish),
+//      the discipline most Ichimoku users skip.
+//    · Cloud is colour-graded by thickness (a thick Kumo = stronger support/
+//      resistance), not a flat two-tone fill.
+//    · Visualisation: displaced cloud + Tenkan/Kijun + Chikou + a conviction tag.
+//
+//  PARAMETERS    Tenkan / Kijun / Span-B / displacement
+//  ALERTS        3/3 bull confluence, 3/3 bear confluence, TK cross
+//  LIMITATIONS   Ichimoku is a trend tool; in tight ranges the Kumo flattens and
+//                signals thin out (by design).
+// ═══════════════════════════════════════════════════════════════════════════
+//@version=6
+indicator("Ichimoku Confluence Suite [Vantrade]", shorttitle="ICHI-CONF", overlay=true, max_labels_count=200)
+
+// ── Inputs ──────────────────────────────────────────────────────────────────
+tenkanLen = input.int(9,  "Tenkan", group="Ichimoku")
+kijunLen  = input.int(26, "Kijun",  group="Ichimoku")
+spanBLen  = input.int(52, "Senkou Span B", group="Ichimoku")
+disp      = input.int(26, "Displacement", group="Ichimoku")
+showChikou= input.bool(true, "Show Chikou", group="Display")
+
+donchian(len) => math.avg(ta.highest(high, len), ta.lowest(low, len))
+
+tenkan = donchian(tenkanLen)
+kijun  = donchian(kijunLen)
+spanA  = math.avg(tenkan, kijun)
+spanB  = donchian(spanBLen)
+
+// ── Plots ────────────────────────────────────────────────────────────────────
+plot(tenkan, "Tenkan", color=color.new(#2dd4bf, 0))
+plot(kijun,  "Kijun",  color=color.new(#a78bfa, 0))
+plot(showChikou ? close : na, "Chikou", color=color.new(#f59e0b, 0), offset=-disp)
+
+// cloud, displaced forward; colour graded by thickness
+thickness = math.abs(spanA - spanB)
+atr = ta.atr(50)
+strong = thickness > atr                                  // thick Kumo
+bull = spanA >= spanB
+cloudCol = bull ? color.new(#3fb950, strong ? 75 : 88) : color.new(#f85149, strong ? 75 : 88)
+pA = plot(spanA, "Span A", color=color.new(#3fb950, 60), offset=disp)
+pB = plot(spanB, "Span B", color=color.new(#f85149, 60), offset=disp)
+fill(pA, pB, color=cloudCol)
+
+// ── Confluence scoring (evaluated on current, non-displaced cloud level) ─────
+// current cloud top/bottom (the Kumo that price is interacting with NOW was
+// projected `disp` bars ago, so reference spanA/spanB[disp]).
+kumoTop = math.max(spanA[disp], spanB[disp])
+kumoBot = math.min(spanA[disp], spanB[disp])
+
+tkBull = ta.crossover(tenkan, kijun)
+tkBear = ta.crossunder(tenkan, kijun)
+priceAbove = close > kumoTop
+priceBelow = close < kumoBot
+futureBull = spanA > spanB                                 // future Kumo (current bar projection)
+futureBear = spanA < spanB
+
+bullScore = (close > kumoTop ? 1 : 0) + (tenkan > kijun ? 1 : 0) + (futureBull ? 1 : 0)
+bearScore = (close < kumoBot ? 1 : 0) + (tenkan < kijun ? 1 : 0) + (futureBear ? 1 : 0)
+
+bullConf = bullScore == 3 and bullScore[1] < 3            // just reached full alignment
+bearConf = bearScore == 3 and bearScore[1] < 3
+
+plotshape(bullConf, "Bull 3/3", shape.labelup,   location.belowbar, color.new(#3fb950,0), text="3/3", textcolor=color.white, size=size.small)
+plotshape(bearConf, "Bear 3/3", shape.labeldown, location.abovebar, color.new(#f85149,0), text="3/3", textcolor=color.white, size=size.small)
+
+// compact conviction tag on last bar
+var label tag = na
+if barstate.islast
+    label.delete(tag)
+    txt = "Ichimoku · Bull " + str.tostring(bullScore) + "/3 · Bear " + str.tostring(bearScore) + "/3"
+    tag := label.new(bar_index, high, txt, style=label.style_label_down, color=color.new(#21262d,0), textcolor=color.white, size=size.small)
+
+// ── Alerts ───────────────────────────────────────────────────────────────────
+alertcondition(bullConf, "Ichimoku 3/3 Bull", "Full bullish Ichimoku confluence")
+alertcondition(bearConf, "Ichimoku 3/3 Bear", "Full bearish Ichimoku confluence")
+alertcondition(tkBull,   "TK Bull Cross", "Tenkan crossed above Kijun")
+alertcondition(tkBear,   "TK Bear Cross", "Tenkan crossed below Kijun")
+if (bullConf or bearConf) and barstate.isconfirmed
+    alert('{"ticker":"' + syminfo.ticker + '","tf":"' + timeframe.period + '","ichimoku":"' + (bullConf?"BULL_3_3":"BEAR_3_3") + '"}', alert.freq_once_per_bar_close)

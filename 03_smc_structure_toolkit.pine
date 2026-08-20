@@ -1,0 +1,145 @@
+// ═══════════════════════════════════════════════════════════════════════════
+//  SMART MONEY STRUCTURE TOOLKIT  ·  Vantrade  ·  Pine Script v6
+// ───────────────────────────────────────────────────────────────────────────
+//  WHAT IT DOES
+//    A clean, repaint-aware implementation of the four pillars of price-action /
+//    smart-money analysis:
+//      · BOS   (Break of Structure)   — trend continuation
+//      · CHoCH (Change of Character)  — trend reversal
+//      · FVG   (Fair Value Gap)       — 3-bar imbalance, auto-mitigated
+//      · OB    (Order Block)          — last opposing candle before the break
+//
+//  WHY IT IS DIFFERENT
+//    · Structure is built from CONFIRMED swing pivots and an explicit internal
+//      trend state machine, so BOS vs CHoCH is decided correctly — not the
+//      naive "close beyond last high" most scripts ship.
+//    · FVGs and OBs are stored in typed arrays and auto-removed the moment price
+//      mitigates them; the chart never clutters with dead zones.
+//    · Visualisation: structure lines + dual zone boxes (demand=green, supply=red)
+//      that fade as they age, drawing the eye to the freshest liquidity.
+//
+//  PARAMETERS    swing length · max live zones · mitigation rule · FVG min size
+//  ALERTS        Bull/Bear BOS, Bull/Bear CHoCH, FVG tap, OB tap
+//  LIMITATIONS   Swing length governs sensitivity; very small TFs need larger len.
+// ═══════════════════════════════════════════════════════════════════════════
+//@version=6
+indicator("Smart Money Structure Toolkit [Vantrade]", shorttitle="SMC-KIT", overlay=true, max_boxes_count=500, max_lines_count=500, max_labels_count=500)
+
+// ── Inputs ──────────────────────────────────────────────────────────────────
+swing      = input.int(8, "Swing Length", minval=2, group="Structure")
+showBOS    = input.bool(true, "Show BOS",  group="Structure")
+showCHoCH  = input.bool(true, "Show CHoCH",group="Structure")
+maxZones   = input.int(6, "Max Live Zones", minval=1, maxval=20, group="Zones")
+fvgMinAtr  = input.float(0.25, "Min FVG Size (×ATR)", step=0.05, group="Zones")
+showFVG    = input.bool(true, "Show Fair Value Gaps", group="Zones")
+showOB     = input.bool(true, "Show Order Blocks",    group="Zones")
+
+cBull = input.color(color.new(#3fb950, 80), "Demand", group="Style", inline="c")
+cBear = input.color(color.new(#f85149, 80), "Supply", group="Style", inline="c")
+
+atr = ta.atr(14)
+
+// ── Swing pivots (confirmed) ─────────────────────────────────────────────────
+ph = ta.pivothigh(high, swing, swing)
+pl = ta.pivotlow(low,  swing, swing)
+
+var float lastSwingHigh = na
+var float lastSwingLow  = na
+var int   trend         = 0   // 1 = up, -1 = down, 0 = undefined
+
+if not na(ph)
+    lastSwingHigh := ph
+if not na(pl)
+    lastSwingLow  := pl
+
+// ── Structure state machine: BOS vs CHoCH ────────────────────────────────────
+bullBOS   = false
+bullCHoCH = false
+bearBOS   = false
+bearCHoCH = false
+
+if not na(lastSwingHigh) and ta.crossover(close, lastSwingHigh) and barstate.isconfirmed
+    if trend >= 0
+        bullBOS := true            // continuation of (or first) up-move
+    else
+        bullCHoCH := true          // was down → now reversing up
+    trend := 1
+    lastSwingHigh := na            // consume the level
+
+if not na(lastSwingLow) and ta.crossunder(close, lastSwingLow) and barstate.isconfirmed
+    if trend <= 0
+        bearBOS := true
+    else
+        bearCHoCH := true
+    trend := -1
+    lastSwingLow := na
+
+drawStruct(cond, y, txt, col, up) =>
+    if cond
+        line.new(bar_index - 1, y, bar_index, y, color=col, width=1, style=line.style_dashed, extend=extend.none)
+        label.new(bar_index, y, txt, style=up ? label.style_label_down : label.style_label_up,
+                  color=col, textcolor=color.white, size=size.tiny)
+
+drawStruct(showBOS   and bullBOS,   close, "BOS",   color.new(#3fb950,0), true)
+drawStruct(showBOS   and bearBOS,   close, "BOS",   color.new(#f85149,0), false)
+drawStruct(showCHoCH and bullCHoCH, close, "CHoCH", color.new(#2dd4bf,0), true)
+drawStruct(showCHoCH and bearCHoCH, close, "CHoCH", color.new(#f59e0b,0), false)
+
+// ── Typed zone store (FVG + OB share the structure) ──────────────────────────
+type Zone
+    box   bx
+    float top
+    float bot
+    bool  bull
+
+var array<Zone> zones = array.new<Zone>()
+
+pushZone(float top, float bot, bool bull) =>
+    col = bull ? cBull : cBear
+    b = box.new(bar_index, top, bar_index + 8, bot, border_color=color.new(col, 40),
+                bgcolor=col, extend=extend.right)
+    z = Zone.new(b, top, bot, bull)
+    array.push(zones, z)
+    // cap live zones — delete the oldest
+    if array.size(zones) > maxZones
+        old = array.shift(zones)
+        box.delete(old.bx)
+
+// ── Fair Value Gaps (3-bar imbalance) ────────────────────────────────────────
+if showFVG and barstate.isconfirmed
+    // bullish FVG: low[0] > high[2]  (gap between bar-2 high and current low)
+    if low > high[2] and (low - high[2]) > atr * fvgMinAtr
+        pushZone(low, high[2], true)
+    // bearish FVG: high[0] < low[2]
+    if high < low[2] and (low[2] - high) > atr * fvgMinAtr
+        pushZone(low[2], high, false)
+
+// ── Order Blocks: last opposing candle before a structure break ──────────────
+if showOB and (bullBOS or bullCHoCH)
+    // last down candle before the up-break → its body is the demand OB
+    if close[1] < open[1]
+        pushZone(math.max(open[1], close[1]), math.min(open[1], close[1]), true)
+if showOB and (bearBOS or bearCHoCH)
+    if close[1] > open[1]
+        pushZone(math.max(open[1], close[1]), math.min(open[1], close[1]), false)
+
+// ── Mitigation: delete a zone once price trades back through it ───────────────
+if array.size(zones) > 0
+    i = array.size(zones) - 1
+    while i >= 0
+        z = array.get(zones, i)
+        mitigated = z.bull ? low <= z.bot : high >= z.top
+        if mitigated and barstate.isconfirmed
+            box.delete(z.bx)
+            array.remove(zones, i)
+        i -= 1
+
+// ── Alerts ───────────────────────────────────────────────────────────────────
+alertcondition(bullBOS,   "Bullish BOS",   "Bullish Break of Structure")
+alertcondition(bearBOS,   "Bearish BOS",   "Bearish Break of Structure")
+alertcondition(bullCHoCH, "Bullish CHoCH", "Bullish Change of Character")
+alertcondition(bearCHoCH, "Bearish CHoCH", "Bearish Change of Character")
+
+if barstate.isconfirmed and (bullBOS or bearBOS or bullCHoCH or bearCHoCH)
+    ev = bullBOS ? "BULL_BOS" : bearBOS ? "BEAR_BOS" : bullCHoCH ? "BULL_CHOCH" : "BEAR_CHOCH"
+    alert('{"ticker":"' + syminfo.ticker + '","tf":"' + timeframe.period + '","structure":"' + ev + '"}', alert.freq_once_per_bar_close)
